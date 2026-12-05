@@ -29,24 +29,33 @@ from tests.embedding_fixture import embedding_invocation, embedding_response
 ALICE = AccessScope(user_id="alice", include_private=False, allowed_statuses=("active",), active_project=None, scope_mode="project-first")
 
 
+class _Refused(Exception):
+    def __init__(self, message: str, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
 class Provider:
     """An embedding provider that records each request and can fail for chosen texts."""
 
     def __init__(self) -> None:
         self.requests: list[list[str]] = []
         self.failing: set[str] = set()
+        self.rate_limited = False
         self.before_answer: Any = None
 
     async def __call__(self, *, input: list[str], **_request: Any) -> dict[str, Any]:
         self.requests.append(list(input))
         if self.before_answer is not None:
             await self.before_answer()
+        if self.rate_limited:
+            raise _Refused("slow down", status_code=429)
         if any(text in self.failing for text in input):
-            raise RuntimeError("the provider refused the text")
+            raise _Refused("the provider refused the text")
         return embedding_response([[float(len(text) % 7 + 1), 1.0, 0.5] for text in input])
 
-    def runtime(self) -> EmbeddingRuntime:
-        return EmbeddingRuntime(EmbeddingSettings(invocation=embedding_invocation()), transport=self)
+    def runtime(self, **settings: Any) -> EmbeddingRuntime:
+        return EmbeddingRuntime(EmbeddingSettings(invocation=embedding_invocation(), **settings), transport=self)
 
 
 @pytest.fixture
@@ -100,8 +109,8 @@ async def test_a_queued_passage_gets_a_vector_with_the_metadata_a_query_filters_
 
     items = await _items(db)
     assert (result.attempted_tasks, result.delivered_tasks, result.failed_tasks) == (2, 2, 0)
-    # One text per call.
-    assert sorted(provider.requests) == sorted([item.text] for item in items)
+    # One request carries the slice's texts.
+    assert [sorted(request) for request in provider.requests] == [sorted(item.text for item in items)]
     stored = _stored(collection)
     assert set(stored) == {item.passage_id for item in items}
     for item in items:
@@ -144,7 +153,9 @@ async def test_a_new_unit_title_embeds_the_passages_again(db, collection, provid
 
     await _delivery(db, collection, provider).deliver_once()
 
-    assert len(provider.requests) == requests + 2
+    assert [sorted(request) for request in provider.requests[requests:]] == [
+        sorted(item.text for item in await _items(db))
+    ]
     items = await _items(db)
     assert {
         passage_id: metadata["embedding_text_hash"] for passage_id, (_vector, metadata) in _stored(collection).items()
@@ -291,3 +302,30 @@ async def test_a_vector_query_applies_project_mode_and_the_facets_before_its_lim
     assert await nearest(source_filter=by_repository, limit=10) == []
     memory_time = MemoryTimeRange(after=datetime(2020, 1, 1, tzinfo=timezone.utc), date_type="memory_updated_at")
     assert await nearest(time_range=memory_time, limit=10) == []
+
+
+async def test_a_rate_limited_slice_fails_as_a_whole_without_a_request_per_passage(db, collection, provider) -> None:
+    provider.rate_limited = True
+    runtime = provider.runtime(timeout_s=0.3, retry_pauses_s=(0.05,))
+
+    result = await PassageVectorDelivery(SqlitePassageStore(db), SqliteVectorStore(collection), runtime).deliver_once()
+
+    assert (result.attempted_tasks, result.delivered_tasks, result.failed_tasks) == (2, 0, 2)
+    # Every request carried the whole slice; none was sent for one passage.
+    assert {len(request) for request in provider.requests} == {2}
+    assert {status for status, _ in (await _attempts(db)).values()} == {"failed"}
+
+
+async def test_a_rate_limit_pause_past_the_deadline_fails_the_slice_without_a_request(db, collection, provider) -> None:
+    from memforge.llm.request_concurrency import concurrency_for
+
+    runtime = provider.runtime(timeout_s=0.3)
+    limit = concurrency_for(runtime.settings.invocation)
+    async with limit.slot() as slot:
+        limit.throttled(slot, retry_after_s=30.0)
+
+    result = await PassageVectorDelivery(SqlitePassageStore(db), SqliteVectorStore(collection), runtime).deliver_once()
+
+    assert (result.attempted_tasks, result.failed_tasks) == (2, 2)
+    assert provider.requests == []
+    assert {status for status, _ in (await _attempts(db)).values()} == {"failed"}

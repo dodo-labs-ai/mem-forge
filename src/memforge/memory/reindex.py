@@ -387,7 +387,7 @@ class VectorIndexes:
                 texts.append(text)
                 metadatas.append(metadata)
             if ids:
-                vectors = await embed_documents_for_index(embedding, store, texts)
+                vectors = await embed_documents_for_index(embedding, store, texts, background=True)
                 await store.upsert(ids, vectors, metadatas)
             indexed += len(ids)
             await self._report(index_id, MEMORY_CORPUS, total, indexed, progress)
@@ -413,7 +413,9 @@ class VectorIndexes:
             after = page[-1]
             items = await self._passages.vector_items(page)
             if items:
-                vectors = await embed_documents_for_index(embedding, store, [item.text for item in items])
+                vectors = await embed_documents_for_index(
+                    embedding, store, [item.text for item in items], background=True,
+                )
                 await store.upsert(
                     [item.passage_id for item in items],
                     vectors,

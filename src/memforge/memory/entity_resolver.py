@@ -220,7 +220,7 @@ class EntityResolver:
                 for start in range(0, len(texts), self.policy.embedding_batch_size):
                     vectors.extend(
                         await self.embedding.embed_documents(
-                            texts[start : start + self.policy.embedding_batch_size]
+                            texts[start : start + self.policy.embedding_batch_size], background=True,
                         )
                     )
                     embedding_batches += 1

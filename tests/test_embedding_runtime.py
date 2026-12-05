@@ -56,6 +56,12 @@ def _text_length_vectors(texts: list[str]) -> dict[str, Any]:
     return embedding_response([[float(len(text)), 1.0] for text in texts])
 
 
+@pytest.fixture(autouse=True)
+def longest_pauses(monkeypatch) -> None:
+    """Draw every jittered pause at its longest, so a test can name the pauses it expects."""
+    monkeypatch.setattr("memforge.llm.embedding.random.uniform", lambda low, high: high)
+
+
 @pytest.fixture
 def recorded_pauses(monkeypatch) -> list[float]:
     """Replace the pause between attempts with a record of how long it would be."""
@@ -420,16 +426,14 @@ async def test_retries_stop_when_the_budget_is_spent(recorded_pauses) -> None:
 
 
 async def test_one_retry_budget_covers_every_slice(recorded_pauses) -> None:
-    provider = ScriptedProvider(
-        ProviderFailure(503),
-        _text_length_vectors,
-        ProviderFailure(503),
-    )
+    provider = ScriptedProvider(*[ProviderFailure(503) for _ in range(5)])
 
     with pytest.raises(EmbeddingProviderError):
         await _runtime(provider, num_retries=1, max_inputs_per_request=1).embed_documents(["a", "bb"])
 
-    assert provider.inputs == [["a"], ["a"], ["bb"]]
+    # Each slice failed once, and the one retry was all the call had.
+    assert len(provider.requests) == 3
+    assert {text for inputs in provider.inputs for text in inputs} == {"a", "bb"}
 
 
 async def test_a_connection_failure_reads_as_an_unreachable_provider() -> None:
@@ -629,3 +633,20 @@ async def test_an_empty_batch_needs_no_request() -> None:
 
     assert await _runtime(provider).embed_documents([]) == []
     assert provider.requests == []
+
+
+async def test_a_pause_is_drawn_between_half_and_all_of_its_scheduled_length(monkeypatch, recorded_pauses) -> None:
+    bounds: list[tuple[float, float]] = []
+
+    def draw(low: float, high: float) -> float:
+        bounds.append((low, high))
+        return low
+
+    monkeypatch.setattr("memforge.llm.embedding.random.uniform", draw)
+    provider = ScriptedProvider(ProviderFailure(503), ProviderFailure(503, retry_after="3"))
+
+    await _runtime(provider).embed_documents(["alpha"])
+
+    assert bounds == [(1.0, 2.0), (2.0, 4.0)]
+    # The provider's Retry-After is a floor the jitter never cuts.
+    assert recorded_pauses == [1.0, 3.0]
